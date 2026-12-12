@@ -11,6 +11,14 @@ import { NodeContext, NodeRuntime } from "@effect/platform-node";
 import { Effect, Layer, Option, pipe } from "effect";
 import { type AuthMode, type GeneratedOperation, operations } from "./generated/operations";
 import { curatedAliases } from "./lib/aliases";
+import {
+  MEMORY_COLLECTION,
+  MEMORY_STATUS_PATH,
+  MEMORY_STORE_PATH,
+  memoryRecallPath,
+  type TypesenseHttpError,
+  typesenseFetch,
+} from "./lib/memory-client";
 import { type MemoryKeyPurpose, resolveMemoryKey } from "./lib/memory-keys";
 import {
   buildAuthorizeUrl,
@@ -1629,9 +1637,6 @@ const generatedCommands = [...rootTree.children.values()]
 // Memory: recall and store support observations via Typesense
 // ---------------------------------------------------------------------------
 
-const TYPESENSE_HOST = "ibtv3lrk986pagomp-1.a1.typesense.net";
-const MEMORY_COLLECTION = "support_memory";
-
 // Each command leases a key scoped to support_memory; never the admin key.
 const getMemoryKey = (command: string, purpose: MemoryKeyPurpose): string | null => {
   const result = resolveMemoryKey(purpose);
@@ -1640,13 +1645,12 @@ const getMemoryKey = (command: string, purpose: MemoryKeyPurpose): string | null
   return null;
 };
 
-const typesenseFetch = (path: string, key: string, init?: RequestInit) =>
-  Effect.promise(() =>
-    fetch(`https://${TYPESENSE_HOST}${path}`, {
-      ...init,
-      headers: { "X-TYPESENSE-API-KEY": key, ...init?.headers },
-    }).then((r) => r.json() as Promise<Record<string, unknown>>),
-  );
+// Print a Typesense HTTP failure (401/403 points at the scoped secret).
+const reportTypesenseError = (command: string) => (error: TypesenseHttpError) =>
+  Effect.sync(() => {
+    printEnvelope(failure(command, error.message, error.code, error.fix, []));
+    return null;
+  });
 
 const memoryRecallCommand = Command.make(
   "recall",
@@ -1661,32 +1665,17 @@ const memoryRecallCommand = Command.make(
       const key = getMemoryKey("memory recall", "search");
       if (!key) return;
 
-      const filterParts = ["write_verdict:=allow", "stale:=false"];
-      const cat = Option.getOrUndefined(category);
-      if (cat) filterParts.push(`category:=${cat}`);
-
-      const params = new URLSearchParams({
-        q: query,
-        query_by: semantic ? "embedding,observation" : "observation",
-        exclude_fields: "embedding",
-        filter_by: filterParts.join("&&"),
-        per_page: String(perPage),
-        prefix: "false",
-      });
-      if (semantic) params.set("vector_query", "embedding:([], alpha: 0.6)");
-
       const data = yield* typesenseFetch(
-        `/collections/${MEMORY_COLLECTION}/documents/search?${params}`,
+        memoryRecallPath({
+          query,
+          perPage,
+          category: Option.getOrUndefined(category),
+          semantic,
+        }),
         key,
-      ) as Effect.Effect<
-        {
-          found: number;
-          search_time_ms: number;
-          hits: Array<{ document: Record<string, unknown>; vector_distance?: number }>;
-        },
-        never,
-        never
-      >;
+        "search",
+      ).pipe(Effect.catchAll(reportTypesenseError("memory recall")));
+      if (!data) return;
 
       const observations = (
         (
@@ -1741,7 +1730,7 @@ const memoryStoreCommand = Command.make(
       const key = getMemoryKey("memory store", "write");
       if (!key) return;
 
-      const result = yield* typesenseFetch(`/collections/${MEMORY_COLLECTION}/documents`, key, {
+      const result = yield* typesenseFetch(MEMORY_STORE_PATH, key, "write", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1756,7 +1745,8 @@ const memoryStoreCommand = Command.make(
           recall_count: 0,
           stale: false,
         }),
-      });
+      }).pipe(Effect.catchAll(reportTypesenseError("memory store")));
+      if (!result) return;
 
       printEnvelope(
         success(
@@ -1783,12 +1773,10 @@ const memoryStatusCommand = Command.make("status", {}, () =>
     const key = getMemoryKey("memory status", "search");
     if (!key) return;
 
-    // The search-scoped key cannot read collection metadata, so the total
-    // comes from an unfiltered search's `found` count.
-    const facetData = yield* typesenseFetch(
-      `/collections/${MEMORY_COLLECTION}/documents/search?q=*&query_by=observation&facet_by=category,write_verdict&per_page=0&exclude_fields=embedding`,
-      key,
+    const facetData = yield* typesenseFetch(MEMORY_STATUS_PATH, key, "search").pipe(
+      Effect.catchAll(reportTypesenseError("memory status")),
     );
+    if (!facetData) return;
 
     const categories: Record<string, number> = {};
     const verdicts: Record<string, number> = {};
