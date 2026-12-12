@@ -9,9 +9,17 @@ import * as CommandDescriptor from "@effect/cli/CommandDescriptor";
 import * as Options from "@effect/cli/Options";
 import { NodeContext, NodeRuntime } from "@effect/platform-node";
 import { Effect, Layer, Option, pipe } from "effect";
-import { execSync } from "node:child_process";
 import { type AuthMode, type GeneratedOperation, operations } from "./generated/operations";
 import { curatedAliases } from "./lib/aliases";
+import {
+  MEMORY_COLLECTION,
+  MEMORY_STATUS_PATH,
+  MEMORY_STORE_PATH,
+  memoryRecallPath,
+  type TypesenseHttpError,
+  typesenseFetch,
+} from "./lib/memory-client";
+import { type MemoryKeyPurpose, resolveMemoryKey } from "./lib/memory-keys";
 import {
   buildAuthorizeUrl,
   addKitAccount,
@@ -1629,28 +1637,20 @@ const generatedCommands = [...rootTree.children.values()]
 // Memory: recall and store support observations via Typesense
 // ---------------------------------------------------------------------------
 
-const TYPESENSE_HOST = "ibtv3lrk986pagomp-1.a1.typesense.net";
-const MEMORY_COLLECTION = "support_memory";
-
-const getTypesenseKey = (): string | null => {
-  try {
-    return execSync("secrets lease ai-hero::typesense_admin_key --ttl 15m", {
-      encoding: "utf-8",
-      timeout: 5000,
-      stdio: ["pipe", "pipe", "pipe"],
-    }).trim();
-  } catch {
-    return null;
-  }
+// Each command leases a key scoped to support_memory; never the admin key.
+const getMemoryKey = (command: string, purpose: MemoryKeyPurpose): string | null => {
+  const result = resolveMemoryKey(purpose);
+  if (result.ok) return result.key;
+  printEnvelope(failure(command, result.message, "NO_KEY", result.fix, []));
+  return null;
 };
 
-const typesenseFetch = (path: string, key: string, init?: RequestInit) =>
-  Effect.promise(() =>
-    fetch(`https://${TYPESENSE_HOST}${path}`, {
-      ...init,
-      headers: { "X-TYPESENSE-API-KEY": key, ...init?.headers },
-    }).then((r) => r.json() as Promise<Record<string, unknown>>),
-  );
+// Print a Typesense HTTP failure (401/403 points at the scoped secret).
+const reportTypesenseError = (command: string) => (error: TypesenseHttpError) =>
+  Effect.sync(() => {
+    printEnvelope(failure(command, error.message, error.code, error.fix, []));
+    return null;
+  });
 
 const memoryRecallCommand = Command.make(
   "recall",
@@ -1662,46 +1662,20 @@ const memoryRecallCommand = Command.make(
   },
   ({ query, perPage, category, semantic }) =>
     Effect.gen(function* () {
-      const key = getTypesenseKey();
-      if (!key) {
-        printEnvelope(
-          failure(
-            "memory recall",
-            "secrets daemon unavailable",
-            "NO_KEY",
-            "Start the secrets daemon: nohup secrets serve &",
-            [],
-          ),
-        );
-        return;
-      }
-
-      const filterParts = ["write_verdict:=allow", "stale:=false"];
-      const cat = Option.getOrUndefined(category);
-      if (cat) filterParts.push(`category:=${cat}`);
-
-      const params = new URLSearchParams({
-        q: query,
-        query_by: semantic ? "embedding,observation" : "observation",
-        exclude_fields: "embedding",
-        filter_by: filterParts.join("&&"),
-        per_page: String(perPage),
-        prefix: "false",
-      });
-      if (semantic) params.set("vector_query", "embedding:([], alpha: 0.6)");
+      const key = getMemoryKey("memory recall", "search");
+      if (!key) return;
 
       const data = yield* typesenseFetch(
-        `/collections/${MEMORY_COLLECTION}/documents/search?${params}`,
+        memoryRecallPath({
+          query,
+          perPage,
+          category: Option.getOrUndefined(category),
+          semantic,
+        }),
         key,
-      ) as Effect.Effect<
-        {
-          found: number;
-          search_time_ms: number;
-          hits: Array<{ document: Record<string, unknown>; vector_distance?: number }>;
-        },
-        never,
-        never
-      >;
+        "search",
+      ).pipe(Effect.catchAll(reportTypesenseError("memory recall")));
+      if (!data) return;
 
       const observations = (
         (
@@ -1753,21 +1727,10 @@ const memoryStoreCommand = Command.make(
   },
   ({ observation, category, source, verdict }) =>
     Effect.gen(function* () {
-      const key = getTypesenseKey();
-      if (!key) {
-        printEnvelope(
-          failure(
-            "memory store",
-            "secrets daemon unavailable",
-            "NO_KEY",
-            "Start the secrets daemon: nohup secrets serve &",
-            [],
-          ),
-        );
-        return;
-      }
+      const key = getMemoryKey("memory store", "write");
+      if (!key) return;
 
-      const result = yield* typesenseFetch(`/collections/${MEMORY_COLLECTION}/documents`, key, {
+      const result = yield* typesenseFetch(MEMORY_STORE_PATH, key, "write", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1782,7 +1745,8 @@ const memoryStoreCommand = Command.make(
           recall_count: 0,
           stale: false,
         }),
-      });
+      }).pipe(Effect.catchAll(reportTypesenseError("memory store")));
+      if (!result) return;
 
       printEnvelope(
         success(
@@ -1806,25 +1770,13 @@ const memoryStoreCommand = Command.make(
 
 const memoryStatusCommand = Command.make("status", {}, () =>
   Effect.gen(function* () {
-    const key = getTypesenseKey();
-    if (!key) {
-      printEnvelope(
-        failure(
-          "memory status",
-          "secrets daemon unavailable",
-          "NO_KEY",
-          "Start the secrets daemon: nohup secrets serve &",
-          [],
-        ),
-      );
-      return;
-    }
+    const key = getMemoryKey("memory status", "search");
+    if (!key) return;
 
-    const data = yield* typesenseFetch(`/collections/${MEMORY_COLLECTION}`, key);
-    const facetData = yield* typesenseFetch(
-      `/collections/${MEMORY_COLLECTION}/documents/search?q=*&query_by=observation&facet_by=category,write_verdict&per_page=0&exclude_fields=embedding`,
-      key,
+    const facetData = yield* typesenseFetch(MEMORY_STATUS_PATH, key, "search").pipe(
+      Effect.catchAll(reportTypesenseError("memory status")),
     );
+    if (!facetData) return;
 
     const categories: Record<string, number> = {};
     const verdicts: Record<string, number> = {};
@@ -1844,8 +1796,8 @@ const memoryStatusCommand = Command.make("status", {}, () =>
       success(
         "memory status",
         {
-          collection: data.name,
-          total_observations: data.num_documents,
+          collection: MEMORY_COLLECTION,
+          total_observations: (facetData as unknown as { found?: number }).found ?? 0,
           categories,
           verdicts,
         },
