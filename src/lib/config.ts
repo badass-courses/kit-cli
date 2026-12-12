@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { BroadcastDefaults, KitConfig, KitHomeConfig } from "./types";
@@ -43,8 +43,36 @@ const mergeConfig = (...configs: Array<Partial<KitConfig>>): KitConfig => {
   return merged;
 };
 
+// The user config holds the Kit API key, so only the owner may read it.
+const CONFIG_FILE_MODE = 0o600;
+const CONFIG_DIR_MODE = 0o700;
+
+/**
+ * Tighten an existing config file that group or other users can access.
+ * Returns true when the mode was changed.
+ */
+export const migrateConfigFileMode = async (
+  path: string,
+  log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
+): Promise<boolean> => {
+  let mode: number;
+  try {
+    mode = (await stat(path)).mode & 0o777;
+  } catch {
+    return false;
+  }
+  if ((mode & 0o077) === 0) return false;
+  await chmod(path, CONFIG_FILE_MODE);
+  log(
+    `kit: tightened ${path} from ${mode.toString(8).padStart(4, "0")} to 0600 (it holds your Kit API key)`,
+  );
+  return true;
+};
+
 export const loadConfig = async (): Promise<KitConfig> => {
-  const userConfig = await readConfigFile(getConfigPath());
+  const configPath = getConfigPath();
+  await migrateConfigFileMode(configPath);
+  const userConfig = await readConfigFile(configPath);
   const projectConfig = await readConfigFile(getProjectConfigPath());
   return mergeConfig(userConfig, projectConfig);
 };
@@ -119,8 +147,10 @@ export const getEffectiveBroadcastDefaults = async (accountId = process.env.KIT_
 
 export const saveConfig = async (config: KitConfig) => {
   const configPath = getConfigPath();
-  await mkdir(dirname(configPath), { recursive: true });
-  await writeFile(configPath, JSON.stringify(config, null, 2));
+  await mkdir(dirname(configPath), { recursive: true, mode: CONFIG_DIR_MODE });
+  await writeFile(configPath, JSON.stringify(config, null, 2), { mode: CONFIG_FILE_MODE });
+  // writeFile's mode only applies when it creates the file.
+  await chmod(configPath, CONFIG_FILE_MODE);
 };
 
 export const saveProjectConfig = async (config: Pick<KitConfig, "currentKitAccount">) => {
