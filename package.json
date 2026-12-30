@@ -1,6 +1,6 @@
 {
   "name": "kit-cli",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Effect-powered CLI wrapper around the Kit API v4",
   "homepage": "https://github.com/badass-courses/kit-cli#readme",
   "bugs": {
