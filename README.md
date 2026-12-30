@@ -24,6 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/badass-courses/kit-cli/main/install
   INSTALL_DIR=/usr/local/bin KIT_CLI_VERSION=v0.2.2 bash
 ```
 
+The installer checks the binary against the `SHA256SUMS` file from the same release and installs nothing if they don't match. This catches a damaged download or a binary swapped on its own; it can't catch a release that an attacker published, because the checksums would be theirs too.
+
 GitHub releases include standalone binaries compiled with `bun build --compile`, so Bun is not required to run `kit`.
 
 Release assets:
