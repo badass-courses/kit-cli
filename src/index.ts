@@ -64,7 +64,7 @@ import { failure, type NextAction, printEnvelope, success } from "./lib/response
 import { shortlinkCommand, resourceCommand, siteCommand } from "./lib/site-commands";
 
 const CLI_NAME = "kit";
-const CLI_VERSION = "0.2.3";
+const CLI_VERSION = "0.2.4";
 
 type CommandTarget = {
   operation: GeneratedOperation;
